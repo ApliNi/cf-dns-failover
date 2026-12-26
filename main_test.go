@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -89,6 +90,18 @@ func writeTempConfigFile(t *testing.T, content string) string {
 		t.Fatalf("创建临时测试配置文件失败: %v", err)
 	}
 	return path
+}
+
+// makeHistory 构造包含指定成功与失败次数的稳定性历史记录
+func makeHistory(okCount, failCount int) []bool {
+	history := make([]bool, 0, okCount+failCount)
+	for range okCount {
+		history = append(history, true)
+	}
+	for range failCount {
+		history = append(history, false)
+	}
+	return history
 }
 
 func TestLoadConfig_SyncCandidateDNS_TopLevel(t *testing.T) {
@@ -179,9 +192,9 @@ cf:
 	}
 }
 func TestLoadConfig_RealConfigFile(t *testing.T) {
-	cfg, err := loadConfig("config.yml")
+	cfg, err := loadConfig("config.example.yml")
 	if err != nil {
-		t.Fatalf("加载 config.yml 失败: %v", err)
+		t.Fatalf("加载 config.example.yml 失败: %v", err)
 	}
 	if len(cfg.List) != 2 {
 		t.Errorf("期望候选列表包含 2 个节点, 实际为 %d", len(cfg.List))
@@ -195,11 +208,17 @@ func TestLoadConfig_RealConfigFile(t *testing.T) {
 	if cfg.CF.RecordName != "xxx.xxx.cc" {
 		t.Errorf("cfg.CF.RecordName 期望为 xxx.xxx.cc, 实际为 %s", cfg.CF.RecordName)
 	}
-	if cfg.SwitchMode != "stability,latency,priority" {
-		t.Errorf("cfg.SwitchMode 期望为 stability,latency,priority, 实际为 %s", cfg.SwitchMode)
+	if cfg.SwitchMode != DefaultSwitchMode {
+		t.Errorf("cfg.SwitchMode 期望为 %s, 实际为 %s", DefaultSwitchMode, cfg.SwitchMode)
 	}
 	if cfg.StabilityWindow != 30 {
 		t.Errorf("cfg.StabilityWindow 期望为 30, 实际为 %d", cfg.StabilityWindow)
+	}
+	if cfg.ProbeTimeout != DefaultProbeTimeout {
+		t.Errorf("cfg.ProbeTimeout 期望为默认值 %d, 实际为 %d", DefaultProbeTimeout, cfg.ProbeTimeout)
+	}
+	if cfg.StabilityPenalty != DefaultStabilityPenalty || cfg.BalancedMargin != DefaultBalancedMargin {
+		t.Errorf("均衡参数期望为默认值 (%v, %v), 实际 (%v, %v)", DefaultStabilityPenalty, DefaultBalancedMargin, cfg.StabilityPenalty, cfg.BalancedMargin)
 	}
 }
 
@@ -843,11 +862,22 @@ func TestParseSwitchMode(t *testing.T) {
 		expectedStr string
 		expectErr   bool
 	}{
-		{"", []SwitchStrategy{StrategyStability, StrategyLatency, StrategyPriority}, "stability,latency,priority", false},
-		{"   ", []SwitchStrategy{StrategyStability, StrategyLatency, StrategyPriority}, "stability,latency,priority", false},
+		{"", []SwitchStrategy{StrategyBalanced, StrategyStability, StrategyLatency, StrategyPriority}, DefaultSwitchMode, false},
+		{"   ", []SwitchStrategy{StrategyBalanced, StrategyStability, StrategyLatency, StrategyPriority}, DefaultSwitchMode, false},
 		{"priority", []SwitchStrategy{StrategyPriority}, "priority", false},
 		{"latency", []SwitchStrategy{StrategyLatency}, "latency", false},
 		{"stability", []SwitchStrategy{StrategyStability}, "stability", false},
+		{"balanced", []SwitchStrategy{StrategyBalanced}, "balanced", false},
+		{"balanced,priority", []SwitchStrategy{StrategyBalanced, StrategyPriority}, "balanced,priority", false},
+		{"balanced > priority", []SwitchStrategy{StrategyBalanced, StrategyPriority}, "balanced,priority", false},
+		{"balance", []SwitchStrategy{StrategyBalanced}, "balanced", false},
+		{"score", []SwitchStrategy{StrategyBalanced}, "balanced", false},
+		{"hybrid", []SwitchStrategy{StrategyBalanced}, "balanced", false},
+		{"weighted", []SwitchStrategy{StrategyBalanced}, "balanced", false},
+		{"综合", []SwitchStrategy{StrategyBalanced}, "balanced", false},
+		{"均衡", []SwitchStrategy{StrategyBalanced}, "balanced", false},
+		{"平衡", []SwitchStrategy{StrategyBalanced}, "balanced", false},
+		{"综合评分", []SwitchStrategy{StrategyBalanced}, "balanced", false},
 		{"latency,priority", []SwitchStrategy{StrategyLatency, StrategyPriority}, "latency,priority", false},
 		{"latency, priority", []SwitchStrategy{StrategyLatency, StrategyPriority}, "latency,priority", false},
 		{"latency，priority", []SwitchStrategy{StrategyLatency, StrategyPriority}, "latency,priority", false},
@@ -927,6 +957,117 @@ func TestNodeState_RecordProbeAndStabilityRate(t *testing.T) {
 	}
 }
 
+func TestObserveLatency(t *testing.T) {
+	t.Run("EWMA", func(t *testing.T) {
+		node := &NodeState{}
+		node.ObserveLatency(100)
+		if node.SmoothedDuration != 100 {
+			t.Errorf("首个延迟期望直接赋值 100, 实际 %v", node.SmoothedDuration)
+		}
+		node.ObserveLatency(200)
+		if got := node.SmoothedDuration; math.Abs(got-130) > 1e-9 {
+			t.Errorf("期望平滑延迟为 130, 实际 %v", got)
+		}
+		node.ObserveLatency(-50) // 负值按 0 参与平滑
+		if got := node.SmoothedDuration; math.Abs(got-91) > 1e-9 {
+			t.Errorf("期望负延迟归零后平滑延迟为 91, 实际 %v", got)
+		}
+	})
+
+	t.Run("零延迟为有效平滑样本", func(t *testing.T) {
+		node := &NodeState{LastDuration: 999}
+		node.ObserveLatency(0)
+		if node.SmoothedDuration != 0 || !node.SmoothedLatencySet {
+			t.Errorf("0ms 期望作为有效样本并标记, 实际 smoothed=%v set=%v", node.SmoothedDuration, node.SmoothedLatencySet)
+		}
+		if got := node.EffectiveLatency(); got != 0 {
+			t.Errorf("已取得 0ms 平滑值时期望返回 0 而非回退 LastDuration, 实际 %v", got)
+		}
+		node.ObserveLatency(80)
+		if got := node.SmoothedDuration; math.Abs(got-24) > 1e-9 {
+			t.Errorf("0ms 样本后再次 80ms 期望平滑延迟为 24, 实际 %v", got)
+		}
+	})
+
+	t.Run("EffectiveLatency 回退 LastDuration", func(t *testing.T) {
+		node := &NodeState{LastDuration: 42}
+		if got := node.EffectiveLatency(); got != 42 {
+			t.Errorf("无平滑值时期望回退 LastDuration 42, 实际 %v", got)
+		}
+		node.ObserveLatency(55)
+		if got := node.EffectiveLatency(); got != 55 {
+			t.Errorf("存在平滑值时期望返回 55, 实际 %v", got)
+		}
+	})
+}
+
+func TestApplyProbeResult_Latency(t *testing.T) {
+	app := &FailoverApp{cfg: &Config{ProbeCount: 2}}
+	node := &NodeState{Status: StatusHealthy}
+
+	app.applyProbeResult(node, probeResult{ok: true, duration: 100})
+	if node.SmoothedDuration != 100 {
+		t.Errorf("成功探测后期望平滑延迟为 100, 实际 %v", node.SmoothedDuration)
+	}
+	app.applyProbeResult(node, probeResult{ok: true, duration: 200})
+	if got := node.SmoothedDuration; math.Abs(got-130) > 1e-9 {
+		t.Errorf("再次成功探测后期望平滑延迟为 130, 实际 %v", got)
+	}
+
+	// 失败探测即使耗时异常大也不参与平滑延迟计算
+	app.applyProbeResult(node, probeResult{ok: false, duration: 99999, errStr: "请求超时"})
+	if got := node.SmoothedDuration; math.Abs(got-130) > 1e-9 {
+		t.Errorf("失败探测不应更新平滑延迟, 期望保持 130, 实际 %v", got)
+	}
+	if node.LastDuration != 99999 {
+		t.Errorf("失败探测仍应记录 LastDuration 99999, 实际 %d", node.LastDuration)
+	}
+	if got := node.EffectiveLatency(); math.Abs(got-130) > 1e-9 {
+		t.Errorf("EffectiveLatency 期望使用平滑延迟 130, 实际 %v", got)
+	}
+
+	// 从未成功过的节点, 失败探测不会产生平滑延迟
+	neverOK := &NodeState{Status: StatusUnknown}
+	app.applyProbeResult(neverOK, probeResult{ok: false, duration: 8888, errStr: "连接失败"})
+	if neverOK.SmoothedDuration != 0 || neverOK.SmoothedLatencySet {
+		t.Errorf("从未成功过的节点期望平滑延迟保持未设置, 实际 smoothed=%v set=%v", neverOK.SmoothedDuration, neverOK.SmoothedLatencySet)
+	}
+
+	// 历史成功延迟均为 0ms 时, 单次失败探测耗时不得通过回退污染平滑延迟
+	zeroNode := &NodeState{Status: StatusHealthy}
+	app.applyProbeResult(zeroNode, probeResult{ok: true, duration: 0})
+	app.applyProbeResult(zeroNode, probeResult{ok: false, duration: 4000, errStr: "请求超时"})
+	if zeroNode.Status != StatusHealthy {
+		t.Fatalf("probe_count=2 下单次失败后节点仍应保持健康, 实际 %s", zeroNode.Status)
+	}
+	if got := zeroNode.EffectiveLatency(); got != 0 {
+		t.Errorf("0ms 成功样本后期望持续使用平滑延迟 0, 实际 %v", got)
+	}
+
+	// 故障期间保留平滑延迟, 恢复成功后继续按 EWMA 混合
+	recovering := &NodeState{Status: StatusHealthy}
+	app.applyProbeResult(recovering, probeResult{ok: true, duration: 100})
+	app.applyProbeResult(recovering, probeResult{ok: false, duration: 500, errStr: "请求超时"})
+	app.applyProbeResult(recovering, probeResult{ok: false, duration: 500, errStr: "请求超时"})
+	if recovering.Status != StatusUnhealthy {
+		t.Fatalf("probe_count=2 下连续失败后期望离线, 实际 %s", recovering.Status)
+	}
+	app.applyProbeResult(recovering, probeResult{ok: true, duration: 300})
+	if got := recovering.SmoothedDuration; math.Abs(got-160) > 1e-9 {
+		t.Errorf("故障恢复首轮成功后期望平滑延迟为 160, 实际 %v", got)
+	}
+	if recovering.Status != StatusUnhealthy {
+		t.Fatalf("probe_count=2 下首次恢复成功后期望仍离线, 实际 %s", recovering.Status)
+	}
+	app.applyProbeResult(recovering, probeResult{ok: true, duration: 300})
+	if got := recovering.SmoothedDuration; math.Abs(got-202) > 1e-9 {
+		t.Errorf("恢复第二轮成功后期望平滑延迟为 202, 实际 %v", got)
+	}
+	if recovering.Status != StatusHealthy {
+		t.Errorf("probe_count=2 下连续两次恢复成功后期望健康, 实际 %s", recovering.Status)
+	}
+}
+
 func TestComparators(t *testing.T) {
 	t.Run("comparePriority", func(t *testing.T) {
 		a := &NodeState{Index: 0}
@@ -977,6 +1118,47 @@ func TestComparators(t *testing.T) {
 		if cmp := compareStability(e, f, 30); cmp != 0 {
 			t.Errorf("期望历史完全相同表现为平局, 实际 cmp=%d", cmp)
 		}
+
+		// 4. 窗口已满且可用率相同: 不再用连续成功次数裁决
+		g := &NodeState{History: []bool{true, true, true, false}} // 3/4, streak=0
+		h := &NodeState{History: []bool{false, true, true, true}} // 3/4, streak=3
+		if cmp := compareStability(g, h, 4); cmp != 0 {
+			t.Errorf("期望窗口已满时仅按可用率裁决为平局, 实际 cmp=%d", cmp)
+		}
+	})
+
+	t.Run("compareBalanced", func(t *testing.T) {
+		// 1. 稳定性相同: 低延迟胜出
+		fast := &NodeState{LastDuration: 20, History: makeHistory(10, 0)}
+		slow := &NodeState{LastDuration: 50, History: makeHistory(10, 0)}
+		if cmp := compareBalanced(fast, slow, DefaultStabilityPenalty); cmp >= 0 {
+			t.Errorf("期望同稳定性下低延迟的 fast 胜出, 实际 cmp=%d", cmp)
+		}
+
+		// 2. 高延迟高稳定 vs 低延迟低稳定: 默认惩罚下低延迟节点评分 140ms 优于稳定节点 150ms
+		stable := &NodeState{LastDuration: 150, History: makeHistory(10, 0)}
+		flaky := &NodeState{LastDuration: 40, History: makeHistory(28, 2)}
+		if cmp := compareBalanced(flaky, stable, DefaultStabilityPenalty); cmp >= 0 {
+			t.Errorf("期望默认惩罚下低延迟节点评分更低而胜出, 实际 cmp=%d", cmp)
+		}
+		// 提高稳定性惩罚后, 稳定节点评分重新占优
+		if cmp := compareBalanced(stable, flaky, 20); cmp >= 0 {
+			t.Errorf("期望高惩罚下稳定节点胜出, 实际 cmp=%d", cmp)
+		}
+
+		// 3. 评分相同 (200ms + 0 vs 50ms + 15ms * 10% * 100 = 200ms): 平局
+		tieA := &NodeState{LastDuration: 200, History: makeHistory(10, 0)}
+		tieB := &NodeState{LastDuration: 50, History: makeHistory(9, 1)}
+		if cmp := compareBalanced(tieA, tieB, DefaultStabilityPenalty); cmp != 0 {
+			t.Errorf("期望评分相同返回平局, 实际 cmp=%d", cmp)
+		}
+
+		// 4. 平滑延迟优先于 LastDuration: a 的平滑延迟 100ms 劣于 b 的 80ms
+		smoothed := &NodeState{LastDuration: 20, SmoothedDuration: 100, SmoothedLatencySet: true, History: makeHistory(10, 0)}
+		raw := &NodeState{LastDuration: 80, History: makeHistory(10, 0)}
+		if cmp := compareBalanced(smoothed, raw, DefaultStabilityPenalty); cmp <= 0 {
+			t.Errorf("期望平滑延迟更高的 smoothed 劣于 raw, 实际 cmp=%d", cmp)
+		}
 	})
 
 	t.Run("compareNodesWithStrategies_Cascade", func(t *testing.T) {
@@ -984,15 +1166,23 @@ func TestComparators(t *testing.T) {
 		// 延迟不同时，仅比延迟
 		a := &NodeState{Index: 1, LastDuration: 10}
 		b := &NodeState{Index: 0, LastDuration: 20}
-		if cmp := compareNodesWithStrategies(a, b, strategies, 30); cmp >= 0 {
+		if cmp := compareNodesWithStrategies(a, b, strategies, 30, DefaultStabilityPenalty); cmp >= 0 {
 			t.Errorf("期望 a 胜出 (较低延迟), 实际 cmp=%d", cmp)
 		}
 
 		// 延迟相同时，由第二级 priority 决定
 		c := &NodeState{Index: 0, LastDuration: 20}
 		d := &NodeState{Index: 1, LastDuration: 20}
-		if cmp := compareNodesWithStrategies(c, d, strategies, 30); cmp >= 0 {
+		if cmp := compareNodesWithStrategies(c, d, strategies, 30, DefaultStabilityPenalty); cmp >= 0 {
 			t.Errorf("期望 c 胜出 (相同延迟，较小索引), 实际 cmp=%d", cmp)
+		}
+
+		// 均衡评分相同时，由第二级 priority 决定 (索引 0 的 f 胜出)
+		balancedStrategies := []SwitchStrategy{StrategyBalanced, StrategyPriority}
+		e := &NodeState{Index: 1, LastDuration: 200, History: makeHistory(10, 0)}
+		f := &NodeState{Index: 0, LastDuration: 50, History: makeHistory(9, 1)}
+		if cmp := compareNodesWithStrategies(e, f, balancedStrategies, 30, DefaultStabilityPenalty); cmp <= 0 {
+			t.Errorf("期望评分平局后由 priority 决定 f 胜出, 实际 cmp=%d", cmp)
 		}
 	})
 }
@@ -1070,10 +1260,10 @@ func TestEvaluateTarget_Modes(t *testing.T) {
 		}
 	})
 
-	t.Run("DefaultStabilityProtectsActive", func(t *testing.T) {
+	t.Run("StabilityProtectsActive", func(t *testing.T) {
 		app := &FailoverApp{
 			cfg: &Config{
-				SwitchStrategies: DefaultSwitchStrategies, // stability, latency, priority
+				SwitchStrategies: []SwitchStrategy{StrategyStability, StrategyLatency, StrategyPriority},
 				StabilityWindow:  30,
 			},
 			state: []*NodeState{
@@ -1096,6 +1286,213 @@ func TestEvaluateTarget_Modes(t *testing.T) {
 		dec2 := app.evaluateTarget()
 		if dec2.TargetIndex != 0 {
 			t.Errorf("期望两者均稳定后按延迟切换到节点 0, 实际 %d", dec2.TargetIndex)
+		}
+	})
+}
+
+func TestEvaluateTarget_Balanced(t *testing.T) {
+	newApp := func(activeIndex int, strategies []SwitchStrategy, states ...*NodeState) *FailoverApp {
+		return &FailoverApp{
+			cfg: &Config{
+				SwitchStrategies: strategies,
+				StabilityWindow:  10,
+				StabilityPenalty: DefaultStabilityPenalty,
+				BalancedMargin:   DefaultBalancedMargin,
+			},
+			state:       states,
+			activeIndex: activeIndex,
+		}
+	}
+	balancedOnly := []SwitchStrategy{StrategyBalanced}
+
+	t.Run("活跃稳定节点切换到高速候选", func(t *testing.T) {
+		// 高速候选评分: 40ms + 15ms * (1-96.7%) * 100 = 90ms <= 150ms * (1-10%) = 135ms
+		app := newApp(0, balancedOnly,
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 150, History: makeHistory(10, 0)},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 40, History: makeHistory(29, 1)},
+		)
+		if dec := app.evaluateTarget(); dec.TargetIndex != 1 {
+			t.Errorf("期望切换到高速候选 1, 实际 %d", dec.TargetIndex)
+		}
+	})
+
+	t.Run("高速节点劣化后回切稳定节点", func(t *testing.T) {
+		// 高速候选劣化到 70%: 评分 40ms + 15ms * 30% * 100 = 490ms, 劣于稳定节点 150ms
+		app := newApp(0, balancedOnly,
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 150, History: makeHistory(10, 0)},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 40, History: makeHistory(7, 3)},
+		)
+		if dec := app.evaluateTarget(); dec.TargetIndex != 0 {
+			t.Errorf("高速节点劣化后活跃为稳定节点时应保持 0, 实际 %d", dec.TargetIndex)
+		}
+		app.activeIndex = 1
+		if dec := app.evaluateTarget(); dec.TargetIndex != 0 {
+			t.Errorf("活跃高速节点劣化后应回切稳定节点 0, 实际 %d", dec.TargetIndex)
+		}
+	})
+
+	t.Run("评分迟滞阈值", func(t *testing.T) {
+		app := newApp(0, balancedOnly,
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 100, History: makeHistory(10, 0)},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 90, History: makeHistory(10, 0)},
+		)
+		// 恰好等于迟滞边界 (100ms * (1-10%) = 90ms) 时允许切换
+		if dec := app.evaluateTarget(); dec.TargetIndex != 1 {
+			t.Errorf("期望评分恰好等于迟滞边界时允许切换, 实际 %d", dec.TargetIndex)
+		}
+		// 改善 8% 仍在迟滞范围内, 保持活跃节点
+		app.state[1].LastDuration = 92
+		if dec := app.evaluateTarget(); dec.TargetIndex != 0 {
+			t.Errorf("期望候选仅改善 8%% 时保持活跃节点 0, 实际 %d", dec.TargetIndex)
+		}
+		// 改善 11% 超过迟滞阈值, 切换到候选
+		app.state[1].LastDuration = 89
+		if dec := app.evaluateTarget(); dec.TargetIndex != 1 {
+			t.Errorf("期望候选改善 11%% 时切换到候选 1, 实际 %d", dec.TargetIndex)
+		}
+
+		// 活跃节点为高延迟稳定节点, 候选略快但未达迟滞阈值时保持活跃
+		appStableActive := newApp(0, balancedOnly,
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 150, History: makeHistory(10, 0)},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 140, History: makeHistory(10, 0)},
+		)
+		if dec := appStableActive.evaluateTarget(); dec.TargetIndex != 0 {
+			t.Errorf("期望候选仅改善 6.7%% 时保持活跃稳定节点 0, 实际 %d", dec.TargetIndex)
+		}
+	})
+
+	t.Run("迟滞仅作用于均衡裁决", func(t *testing.T) {
+		app := newApp(0, []SwitchStrategy{StrategyStability, StrategyBalanced},
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 50, History: []bool{true, false}},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 48, History: []bool{true, true}},
+		)
+		app.cfg.StabilityPenalty = 0.01
+		if app.balancedSwitchAllowed(app.state[1], app.state[0]) {
+			t.Fatalf("测试前置条件不成立: 候选评分改善应低于迟滞阈值")
+		}
+		if dec := app.evaluateTarget(); dec.TargetIndex != 1 {
+			t.Errorf("期望稳定性裁决优先于均衡迟滞并切换到候选 1, 实际 %d", dec.TargetIndex)
+		}
+
+		// 稳定性平局时由 balanced 裁决, 此时应应用迟滞
+		appEqualStability := newApp(0, []SwitchStrategy{StrategyStability, StrategyBalanced},
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 100, History: []bool{true, true}},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 92, History: []bool{true, true}},
+		)
+		if dec := appEqualStability.evaluateTarget(); dec.TargetIndex != 0 {
+			t.Errorf("期望稳定性平局由 balanced 裁决且改善不足迟滞阈值时保持活跃节点 0, 实际 %d", dec.TargetIndex)
+		}
+		appEqualStability.state[1].LastDuration = 80
+		if dec := appEqualStability.evaluateTarget(); dec.TargetIndex != 1 {
+			t.Errorf("期望稳定性平局由 balanced 裁决且改善超过迟滞阈值时切换到候选 1, 实际 %d", dec.TargetIndex)
+		}
+
+		// latency 裁决优先于 balanced 时立即切换, 不受迟滞限制
+		appLatency := newApp(0, []SwitchStrategy{StrategyLatency, StrategyBalanced},
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 100, History: makeHistory(10, 0)},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 92, History: makeHistory(10, 0)},
+		)
+		if dec := appLatency.evaluateTarget(); dec.TargetIndex != 1 {
+			t.Errorf("期望 latency 裁决优先于均衡迟滞并切换到候选 1, 实际 %d", dec.TargetIndex)
+		}
+	})
+
+	t.Run("组合策略评分平局时由优先级立即裁决", func(t *testing.T) {
+		app := newApp(1, []SwitchStrategy{StrategyBalanced, StrategyPriority},
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 100, History: makeHistory(10, 0)},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 100, History: makeHistory(10, 0)},
+		)
+		if dec := app.evaluateTarget(); dec.TargetIndex != 0 {
+			t.Errorf("期望评分平局由 priority 裁决立即切换到索引更小的候选 0, 实际 %d", dec.TargetIndex)
+		}
+	})
+
+	t.Run("组合策略先均衡后优先级", func(t *testing.T) {
+		app := newApp(1, []SwitchStrategy{StrategyBalanced, StrategyPriority},
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 92, History: makeHistory(10, 0)},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 100, History: makeHistory(10, 0)},
+		)
+		// 候选索引更小但评分仅改善 8%, 仍保持活跃节点
+		if dec := app.evaluateTarget(); dec.TargetIndex != 1 {
+			t.Errorf("期望评分改善不足迟滞阈值时保持活跃节点 1, 实际 %d", dec.TargetIndex)
+		}
+		// 候选评分明显超过迟滞阈值, 切换到候选
+		app.state[0].LastDuration = 80
+		if dec := app.evaluateTarget(); dec.TargetIndex != 0 {
+			t.Errorf("期望评分明显超过迟滞阈值时切换到候选 0, 实际 %d", dec.TargetIndex)
+		}
+	})
+
+	t.Run("默认惩罚按稳定性观测区间权衡", func(t *testing.T) {
+		app := newApp(0, balancedOnly,
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 450, History: []bool{true, true, true, true, true, true, true, false}},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 598, History: makeHistory(30, 0)},
+		)
+		// 早期单次失败 (87.5%): 450 + 15 * 12.5 = 637.5ms, 598 > 637.5 * 0.9, 保持活跃节点
+		if dec := app.evaluateTarget(); dec.TargetIndex != 0 {
+			t.Errorf("期望早期单次失败时保持活跃节点 0, 实际 %d", dec.TargetIndex)
+		}
+		// 持续不稳定 (83.3%): 450 + 15 * 16.7 = 700ms, 598 <= 700 * 0.9, 切换到稳定节点
+		app.state[0].History = makeHistory(25, 5)
+		if dec := app.evaluateTarget(); dec.TargetIndex != 1 {
+			t.Errorf("期望稳定性明显下降时切换到稳定节点 1, 实际 %d", dec.TargetIndex)
+		}
+	})
+
+	t.Run("默认策略链应用迟滞并由后续策略裁决", func(t *testing.T) {
+		strategies := append([]SwitchStrategy(nil), DefaultSwitchStrategies...)
+		app := newApp(0, strategies,
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 100, History: makeHistory(10, 0)},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 95, History: makeHistory(10, 0)},
+		)
+		if dec := app.evaluateTarget(); dec.TargetIndex != 0 {
+			t.Errorf("期望候选仅改善 5%% 时保持活跃节点 0, 实际 %d", dec.TargetIndex)
+		}
+		app.state[1].LastDuration = 90
+		if dec := app.evaluateTarget(); dec.TargetIndex != 1 {
+			t.Errorf("期望候选改善 10%% 时切换到候选 1, 实际 %d", dec.TargetIndex)
+		}
+
+		// 评分相同时由 stability 裁决, 不受 balanced 迟滞限制
+		appTie := newApp(1, strategies,
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 300, History: makeHistory(10, 0)},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 150, History: makeHistory(9, 1)},
+		)
+		// 节点 0: 300ms + 0 = 300ms; 节点 1: 150ms + 15 * 10% = 300ms
+		if dec := appTie.evaluateTarget(); dec.TargetIndex != 0 {
+			t.Errorf("期望评分平局由 stability 裁决切换到节点 0, 实际 %d", dec.TargetIndex)
+		}
+	})
+
+	t.Run("按配置的迟滞阈值裁决", func(t *testing.T) {
+		app := newApp(0, balancedOnly,
+			&NodeState{Index: 0, Status: StatusHealthy, LastDuration: 100, History: makeHistory(10, 0)},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 92, History: makeHistory(10, 0)},
+		)
+		app.cfg.BalancedMargin = 20
+		if dec := app.evaluateTarget(); dec.TargetIndex != 0 {
+			t.Errorf("期望 20%% 迟滞下候选改善 8%% 时保持活跃节点 0, 实际 %d", dec.TargetIndex)
+		}
+		app.state[1].LastDuration = 80
+		if dec := app.evaluateTarget(); dec.TargetIndex != 1 {
+			t.Errorf("期望 20%% 迟滞下候选改善 20%% 时切换到候选 1, 实际 %d", dec.TargetIndex)
+		}
+	})
+
+	t.Run("活跃节点不健康时不受迟滞限制", func(t *testing.T) {
+		app := newApp(0, balancedOnly,
+			&NodeState{Index: 0, Status: StatusUnhealthy, LastDuration: 50, History: makeHistory(10, 0)},
+			&NodeState{Index: 1, Status: StatusHealthy, LastDuration: 100, History: makeHistory(10, 0)},
+			&NodeState{Index: 2, Status: StatusHealthy, LastDuration: 92, History: makeHistory(10, 0)},
+		)
+		if dec := app.evaluateTarget(); dec.TargetIndex != 2 {
+			t.Errorf("活跃节点不健康时应直接选择评分最优的健康候选 2, 实际 %d", dec.TargetIndex)
+		}
+		for _, s := range app.state {
+			s.Status = StatusUnhealthy
+		}
+		if dec := app.evaluateTarget(); dec.TargetIndex != -1 {
+			t.Errorf("全部不健康期望返回 -1, 实际 %d", dec.TargetIndex)
 		}
 	})
 }
@@ -1133,6 +1530,45 @@ func TestFormatNodeSuffix(t *testing.T) {
 	suffixErr := appWithStability.formatNodeSuffix(nodeUnhealthy)
 	if suffixErr != "请求超时" {
 		t.Errorf("期望 '请求超时', 实际 %q", suffixErr)
+	}
+}
+
+func TestFormatNodeSuffix_Balanced(t *testing.T) {
+	app := &FailoverApp{
+		cfg: &Config{
+			SwitchStrategies: []SwitchStrategy{StrategyBalanced},
+		},
+	}
+	node := &NodeState{
+		Status:       StatusHealthy,
+		LastDuration: 45,
+		History:      makeHistory(9, 1),
+	}
+	// 评分: 45ms + 15ms * (1-90%) * 100 = 195ms
+	if suffix := app.formatNodeSuffix(node); suffix != "45ms (稳定性 90%, 评分 195ms)" {
+		t.Errorf("期望 '45ms (稳定性 90%%, 评分 195ms)', 实际 %q", suffix)
+	}
+
+	// 同时配置 stability 与 balanced 时只展示一份稳定性与评分, 非整数比例保留一位小数
+	appBoth := &FailoverApp{
+		cfg: &Config{
+			SwitchStrategies: []SwitchStrategy{StrategyStability, StrategyBalanced},
+		},
+	}
+	nodeThird := &NodeState{
+		Status:       StatusHealthy,
+		LastDuration: 30,
+		History:      []bool{true, true, false}, // 66.7%
+	}
+	// 评分: 30ms + 15ms * (1-2/3) * 100 = 530ms
+	if suffix := appBoth.formatNodeSuffix(nodeThird); suffix != "30ms (稳定性 66.7%, 评分 530ms)" {
+		t.Errorf("期望 '30ms (稳定性 66.7%%, 评分 530ms)', 实际 %q", suffix)
+	}
+
+	// 展示延迟使用 LastDuration, 评分计算使用平滑延迟: 60ms + 15ms * 10% * 100 = 210ms
+	node.ObserveLatency(60)
+	if suffix := app.formatNodeSuffix(node); suffix != "45ms (稳定性 90%, 评分 210ms)" {
+		t.Errorf("期望 '45ms (稳定性 90%%, 评分 210ms)', 实际 %q", suffix)
 	}
 }
 
@@ -1175,14 +1611,40 @@ list:
 	if err != nil {
 		t.Fatalf("loadConfig 失败: %v", err)
 	}
-	if cfg.SwitchMode != "stability,latency,priority" {
-		t.Errorf("期望默认 SwitchMode 为 stability,latency,priority, 实际 %s", cfg.SwitchMode)
+	if cfg.SwitchMode != DefaultSwitchMode {
+		t.Errorf("期望默认 SwitchMode 为 %s, 实际 %s", DefaultSwitchMode, cfg.SwitchMode)
 	}
-	if len(cfg.SwitchStrategies) != 3 || cfg.SwitchStrategies[0] != StrategyStability || cfg.SwitchStrategies[1] != StrategyLatency || cfg.SwitchStrategies[2] != StrategyPriority {
-		t.Errorf("期望默认 SwitchStrategies 为 [stability, latency, priority], 实际 %v", cfg.SwitchStrategies)
+	expectedStrategies := []SwitchStrategy{StrategyBalanced, StrategyStability, StrategyLatency, StrategyPriority}
+	if len(cfg.SwitchStrategies) != len(expectedStrategies) {
+		t.Fatalf("期望默认 SwitchStrategies 为 %v, 实际 %v", expectedStrategies, cfg.SwitchStrategies)
+	}
+	for i, strat := range expectedStrategies {
+		if cfg.SwitchStrategies[i] != strat {
+			t.Errorf("期望默认 SwitchStrategies[%d] 为 %s, 实际 %s", i, strat, cfg.SwitchStrategies[i])
+		}
 	}
 	if cfg.StabilityWindow != DefaultStabilityWindow {
 		t.Errorf("期望默认 StabilityWindow 为 %d, 实际 %d", DefaultStabilityWindow, cfg.StabilityWindow)
+	}
+}
+
+func TestLoadConfig_DefaultProbeTimeout(t *testing.T) {
+	content := `
+cf:
+  record_name: "test.example.com"
+list:
+  - detect: "https://node1.example.com"
+    value: "target1.com"
+`
+	cfg, err := loadConfig(writeTempConfigFile(t, content))
+	if err != nil {
+		t.Fatalf("loadConfig 失败: %v", err)
+	}
+	if cfg.ProbeTimeout != DefaultProbeTimeout {
+		t.Errorf("期望默认 ProbeTimeout 为 %d, 实际 %d", DefaultProbeTimeout, cfg.ProbeTimeout)
+	}
+	if DefaultProbeTimeout != 8 {
+		t.Errorf("期望默认探测超时为 8 秒, 实际 %d", DefaultProbeTimeout)
 	}
 }
 
@@ -1220,6 +1682,67 @@ list:
 	}
 	if len(cfg.SwitchStrategies) != 2 || cfg.SwitchStrategies[0] != StrategyLatency || cfg.SwitchStrategies[1] != StrategyPriority {
 		t.Errorf("期望 SwitchStrategies 为 [latency, priority], 实际 %v", cfg.SwitchStrategies)
+	}
+}
+
+func TestLoadConfig_BalancedSettings(t *testing.T) {
+	base := `
+cf:
+  record_name: "test.example.com"
+list:
+  - detect: "https://node1.example.com"
+    value: "target1.com"
+`
+	t.Run("解析配置字段", func(t *testing.T) {
+		content := `
+switch_mode: balanced,priority
+stability_penalty: 3.5
+balanced_margin: 20
+` + base
+		cfg, err := loadConfig(writeTempConfigFile(t, content))
+		if err != nil {
+			t.Fatalf("loadConfig 失败: %v", err)
+		}
+		if cfg.SwitchMode != "balanced,priority" {
+			t.Errorf("期望 SwitchMode 为 balanced,priority, 实际 %s", cfg.SwitchMode)
+		}
+		if len(cfg.SwitchStrategies) != 2 || cfg.SwitchStrategies[0] != StrategyBalanced || cfg.SwitchStrategies[1] != StrategyPriority {
+			t.Errorf("期望 SwitchStrategies 为 [balanced, priority], 实际 %v", cfg.SwitchStrategies)
+		}
+		if cfg.StabilityPenalty != 3.5 {
+			t.Errorf("期望 StabilityPenalty 为 3.5, 实际 %v", cfg.StabilityPenalty)
+		}
+		if cfg.BalancedMargin != 20 {
+			t.Errorf("期望 BalancedMargin 为 20, 实际 %v", cfg.BalancedMargin)
+		}
+	})
+
+	defaults := []struct {
+		name        string
+		extra       string
+		wantPenalty float64
+		wantMargin  float64
+	}{
+		{name: "缺省值", wantPenalty: DefaultStabilityPenalty, wantMargin: DefaultBalancedMargin},
+		{name: "稳定性惩罚为零回退默认", extra: "stability_penalty: 0\n", wantPenalty: DefaultStabilityPenalty, wantMargin: DefaultBalancedMargin},
+		{name: "稳定性惩罚为负回退默认", extra: "stability_penalty: -1\n", wantPenalty: DefaultStabilityPenalty, wantMargin: DefaultBalancedMargin},
+		{name: "迟滞阈值为零回退默认", extra: "balanced_margin: 0\n", wantPenalty: DefaultStabilityPenalty, wantMargin: DefaultBalancedMargin},
+		{name: "迟滞阈值等于上限保持", extra: "balanced_margin: 90\n", wantPenalty: DefaultStabilityPenalty, wantMargin: 90},
+		{name: "迟滞阈值超过上限截断", extra: "balanced_margin: 200\n", wantPenalty: DefaultStabilityPenalty, wantMargin: 90},
+	}
+	for _, tc := range defaults {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := loadConfig(writeTempConfigFile(t, tc.extra+base))
+			if err != nil {
+				t.Fatalf("loadConfig 失败: %v", err)
+			}
+			if cfg.StabilityPenalty != tc.wantPenalty {
+				t.Errorf("期望 StabilityPenalty 为 %v, 实际 %v", tc.wantPenalty, cfg.StabilityPenalty)
+			}
+			if cfg.BalancedMargin != tc.wantMargin {
+				t.Errorf("期望 BalancedMargin 为 %v, 实际 %v", tc.wantMargin, cfg.BalancedMargin)
+			}
+		})
 	}
 }
 
@@ -1388,9 +1911,169 @@ func TestRunCycle_HistoryOnlyRecordedOnCandidateStatusChange(t *testing.T) {
 
 	// 节点 0 历史记录为 [true, false, true] => 2/3 = 66.7%
 	// 节点 1 历史记录为 [true, true, true]   => 3/3 = 100%
-	// 在 stability,latency,priority 模式下，节点 1 历史稳定性更高，故保护活跃节点 1，不发生回切抢占
+	// 在 stability,priority 模式下，节点 1 历史稳定性更高，故保护活跃节点 1，不发生回切抢占
 	if app.activeIndex != 1 {
 		t.Errorf("刚恢复的节点 0 历史稳定性(66.7%%)劣于持续健康的节点 1(100%%)，期望继续保持活跃节点 1, 实际切到了 %d", app.activeIndex)
 	}
 }
 
+func TestRunCycle_HistoryAndSmoothedLatency(t *testing.T) {
+	probeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer probeServer.Close()
+
+	cfg := &Config{
+		LoopTime:         10,
+		ProbeCount:       2,
+		ProbeRetry:       1,
+		ProbeTimeout:     2,
+		StabilityWindow:  10,
+		SwitchMode:       "priority",
+		SwitchStrategies: []SwitchStrategy{StrategyPriority},
+		List:             []CandidateNode{{Detect: probeServer.URL, Value: "target0.com"}},
+	}
+	app, err := NewFailoverApp(cfg)
+	if err != nil {
+		t.Fatalf("NewFailoverApp 失败: %v", err)
+	}
+	app.activeIndex = 0
+
+	app.RunCycle()
+	node := app.state[0]
+	firstDuration := node.LastDuration
+	if firstDuration < 15 {
+		t.Fatalf("初始探测 LastDuration 期望 >= 15ms, 实际 %dms", firstDuration)
+	}
+	if !node.SmoothedLatencySet || node.SmoothedDuration != float64(firstDuration) {
+		t.Fatalf("初始探测期望平滑延迟等于首个 LastDuration %d, 实际 smoothed=%v set=%v", firstDuration, node.SmoothedDuration, node.SmoothedLatencySet)
+	}
+	if len(node.History) != 1 {
+		t.Fatalf("初始探测后 History 长度期望 1, 实际 %d", len(node.History))
+	}
+	firstSmoothed := node.SmoothedDuration
+
+	app.RunCycle()
+	if node.LastDuration < 15 {
+		t.Errorf("第二轮探测 LastDuration 期望 >= 15ms, 实际 %dms", node.LastDuration)
+	}
+	expected := firstSmoothed*(1-latencyEWMAAlpha) + float64(node.LastDuration)*latencyEWMAAlpha
+	if math.Abs(node.SmoothedDuration-expected) > 1e-6 {
+		t.Errorf("第二轮探测期望平滑延迟约 %v, 实际 %v", expected, node.SmoothedDuration)
+	}
+	if len(node.History) != 1 {
+		t.Errorf("常规探测后 History 长度期望保持 1, 实际 %d", len(node.History))
+	}
+	if app.activeIndex != 0 {
+		t.Errorf("单节点期望保持活跃节点 0, 实际 %d", app.activeIndex)
+	}
+}
+
+func TestBalancedConfig(t *testing.T) {
+	t.Run("默认参数补齐", func(t *testing.T) {
+		cfg := &Config{}
+		app, err := NewFailoverApp(cfg)
+		if err != nil {
+			t.Fatalf("NewFailoverApp 失败: %v", err)
+		}
+		if cfg.StabilityPenalty != DefaultStabilityPenalty {
+			t.Errorf("期望 StabilityPenalty 默认 %v, 实际 %v", DefaultStabilityPenalty, cfg.StabilityPenalty)
+		}
+		if cfg.BalancedMargin != DefaultBalancedMargin {
+			t.Errorf("期望 BalancedMargin 默认 %v, 实际 %v", DefaultBalancedMargin, cfg.BalancedMargin)
+		}
+		if cfg.SwitchMode != DefaultSwitchMode || len(cfg.SwitchStrategies) != 4 ||
+			cfg.SwitchStrategies[0] != StrategyBalanced || cfg.SwitchStrategies[1] != StrategyStability ||
+			cfg.SwitchStrategies[2] != StrategyLatency || cfg.SwitchStrategies[3] != StrategyPriority {
+			t.Errorf("期望默认 SwitchMode 为 %s 且 SwitchStrategies 为 [balanced, stability, latency, priority], 实际 mode=%s strategies=%v", DefaultSwitchMode, cfg.SwitchMode, cfg.SwitchStrategies)
+		}
+		if len(app.state) != 0 || app.activeIndex != -1 {
+			t.Errorf("空候选列表期望 state 为空且 activeIndex=-1, 实际 state=%d activeIndex=%d", len(app.state), app.activeIndex)
+		}
+		if got := app.stabilityPenalty(); got != DefaultStabilityPenalty {
+			t.Errorf("期望访问器 stabilityPenalty 返回默认值, 实际 %v", got)
+		}
+		if got := app.balancedMargin(); got != DefaultBalancedMargin/100 {
+			t.Errorf("期望访问器 balancedMargin 返回默认值, 实际 %v", got)
+		}
+	})
+
+	t.Run("直接构造配置的边界值", func(t *testing.T) {
+		cfg := &Config{
+			SwitchMode:       "balanced",
+			StabilityPenalty: -1,
+			BalancedMargin:   200,
+		}
+		app, err := NewFailoverApp(cfg)
+		if err != nil {
+			t.Fatalf("NewFailoverApp 失败: %v", err)
+		}
+		if cfg.SwitchMode != "balanced" || len(cfg.SwitchStrategies) != 1 || cfg.SwitchStrategies[0] != StrategyBalanced {
+			t.Errorf("期望解析为 balanced 策略, 实际 SwitchMode=%q, SwitchStrategies=%v", cfg.SwitchMode, cfg.SwitchStrategies)
+		}
+		if cfg.StabilityPenalty != DefaultStabilityPenalty {
+			t.Errorf("期望负惩罚回退默认 %v, 实际 %v", DefaultStabilityPenalty, cfg.StabilityPenalty)
+		}
+		if cfg.BalancedMargin != 90 {
+			t.Errorf("期望迟滞阈值截断为 90, 实际 %v", cfg.BalancedMargin)
+		}
+		if got := app.balancedMargin(); got != 0.9 {
+			t.Errorf("期望访问器 balancedMargin 返回 0.9, 实际 %v", got)
+		}
+	})
+}
+
+func TestBalancedAccessors(t *testing.T) {
+	var nilApp *FailoverApp
+	if got := nilApp.stabilityPenalty(); got != DefaultStabilityPenalty {
+		t.Errorf("nil app stabilityPenalty 期望默认 %v, 实际 %v", DefaultStabilityPenalty, got)
+	}
+	if got := nilApp.balancedMargin(); got != DefaultBalancedMargin/100 {
+		t.Errorf("nil app balancedMargin 期望默认 %v, 实际 %v", DefaultBalancedMargin/100, got)
+	}
+
+	appNoCfg := &FailoverApp{}
+	if got := appNoCfg.stabilityPenalty(); got != DefaultStabilityPenalty {
+		t.Errorf("nil cfg stabilityPenalty 期望默认 %v, 实际 %v", DefaultStabilityPenalty, got)
+	}
+	if got := appNoCfg.balancedMargin(); got != DefaultBalancedMargin/100 {
+		t.Errorf("nil cfg balancedMargin 期望默认 %v, 实际 %v", DefaultBalancedMargin/100, got)
+	}
+
+	app := &FailoverApp{cfg: &Config{StabilityPenalty: 3.5, BalancedMargin: 20}}
+	if got := app.stabilityPenalty(); got != 3.5 {
+		t.Errorf("期望 stabilityPenalty 返回 3.5, 实际 %v", got)
+	}
+	if got := app.balancedMargin(); got != 0.2 {
+		t.Errorf("期望 balancedMargin 返回 0.2, 实际 %v", got)
+	}
+
+	appEdge := &FailoverApp{cfg: &Config{StabilityPenalty: -1, BalancedMargin: 200}}
+	if got := appEdge.stabilityPenalty(); got != DefaultStabilityPenalty {
+		t.Errorf("负惩罚期望回退默认 %v, 实际 %v", DefaultStabilityPenalty, got)
+	}
+	if got := appEdge.balancedMargin(); got != 0.9 {
+		t.Errorf("期望 balancedMargin 截断为 0.9, 实际 %v", got)
+	}
+}
+
+func TestBalancedStrategyHelpers_NilSafe(t *testing.T) {
+	var nilApp *FailoverApp
+	if nilApp.hasBalancedStrategy() || nilApp.hasStrategy(StrategyBalanced) {
+		t.Errorf("nil app 期望不包含 balanced 策略")
+	}
+
+	appNoCfg := &FailoverApp{}
+	if appNoCfg.hasBalancedStrategy() || appNoCfg.hasStrategy(StrategyBalanced) {
+		t.Errorf("app with nil cfg 期望不包含 balanced 策略")
+	}
+
+	app := &FailoverApp{cfg: &Config{SwitchStrategies: []SwitchStrategy{StrategyBalanced, StrategyPriority}}}
+	if !app.hasBalancedStrategy() || !app.hasStrategy(StrategyBalanced) {
+		t.Errorf("期望包含 balanced 策略")
+	}
+	if app.hasStabilityStrategy() {
+		t.Errorf("未配置 stability 时 hasStabilityStrategy 期望返回 false")
+	}
+}

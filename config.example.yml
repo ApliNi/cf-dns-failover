@@ -4,14 +4,19 @@ loop_time: 10
 probe_count: 2
 # 探测失败重试次数: 一次探测如果失败就立即重试，最多尝试 n 次
 probe_retry: 2
-# 单次探测超时时间，秒 (若填写 >1000 则按毫秒处理)
-probe_timeout: 4
-# 候选节点切换模式: 支持 stability (历史稳定性) / latency (最低延迟) / priority (列表顺序)
+# 单次探测超时时间，秒 (若填写 >1000 则按毫秒处理，默认: 8)
+probe_timeout: 8
+# 候选节点切换模式: 支持 balanced (综合评分) / stability (历史稳定性) / latency (最低延迟) / priority (列表顺序)
 # 支持按优先级分级筛选，使用逗号 (,) 或 > 分隔，例如 latency,priority 表示延迟相同时按列表顺序选择
-# 默认值: stability,latency,priority (历史稳定性 > 最低延迟 > 列表顺序)
-switch_mode: stability,latency,priority
+# 默认优先综合评分兼顾延迟与稳定性（综合评分 = 平滑延迟 + 不稳定度惩罚，并带防抖迟滞）；需要纯综合评分时可改为 balanced 或 balanced,priority
+# 默认值: balanced,stability,latency,priority (综合评分 > 历史稳定性 > 最低延迟 > 列表顺序)
+switch_mode: balanced,stability,latency,priority
 # 历史稳定性统计的滑动窗口大小 (仅记录实际发生候选状态变更时的最近 n 轮测试结果，默认: 30，可选)
 stability_window: 30
+# 均衡模式中稳定性每低于 100% 一个百分点折算的等效延迟惩罚 (毫秒)，<=0 回退默认 15，可选
+stability_penalty: 15
+# 均衡模式防抖迟滞阈值 (百分比，<=0 回退默认 10，>90 截断为 90)，仅对由 balanced 裁决的切换生效：候选综合评分不高于当前活跃节点评分的 (1 - 该比例%) 才切换，默认: 10，可选
+balanced_margin: 10
 # 探测网络代理 (支持 http://, https://, socks5://)，留空表示直连或遵循系统环境变量
 probe_proxy: ""
 # Cloudflare API 网络代理 (支持 http://, https://, socks5://)，留空表示直连或遵循系统环境变量

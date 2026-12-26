@@ -32,11 +32,30 @@ const (
 	StrategyStability SwitchStrategy = "stability"
 	StrategyLatency   SwitchStrategy = "latency"
 	StrategyPriority  SwitchStrategy = "priority"
+	StrategyBalanced  SwitchStrategy = "balanced"
 )
 
 const DefaultStabilityWindow = 30
 
+// DefaultStabilityPenalty 均衡模式下稳定性每低于 100% 一个百分点的等效延迟惩罚 (毫秒)
+const DefaultStabilityPenalty = 15.0
+
+// DefaultBalancedMargin 均衡模式防抖迟滞阈值 (百分比)
+const DefaultBalancedMargin = 10.0
+
+// MaxBalancedMargin 均衡模式防抖迟滞阈值上限 (百分比)
+const MaxBalancedMargin = 90.0
+
+// latencyEWMAAlpha 平滑延迟指数滑动平均权重
+const latencyEWMAAlpha = 0.3
+
+// DefaultProbeTimeout 单次探测默认超时时间 (秒)
+const DefaultProbeTimeout = 8
+
+const DefaultSwitchMode = "balanced,stability,latency,priority"
+
 var DefaultSwitchStrategies = []SwitchStrategy{
+	StrategyBalanced,
 	StrategyStability,
 	StrategyLatency,
 	StrategyPriority,
@@ -51,6 +70,8 @@ type Config struct {
 	CFProxy          string           `json:"cf_proxy"`
 	SwitchMode       string           `json:"switch_mode"`
 	StabilityWindow  int              `json:"stability_window"`
+	StabilityPenalty float64          `json:"stability_penalty"`
+	BalancedMargin   float64          `json:"balanced_margin"`
 	SwitchStrategies []SwitchStrategy `json:"-"`
 	SyncCandidateDNS bool             `json:"sync_candidate_dns"`
 	CF               CFConfig         `json:"cf"`
@@ -92,15 +113,38 @@ const (
 )
 
 type NodeState struct {
-	Index        int
-	Detect       string
-	Value        string
-	Status       NodeStatus
-	OkStreak     int
-	FailStreak   int
-	LastDuration int64
-	LastError    string
-	History      []bool
+	Index              int
+	Detect             string
+	Value              string
+	Status             NodeStatus
+	OkStreak           int
+	FailStreak         int
+	LastDuration       int64
+	SmoothedDuration   float64
+	SmoothedLatencySet bool
+	LastError          string
+	History            []bool
+}
+
+// ObserveLatency 记录一次成功探测的延迟并更新指数滑动平均 (仅成功探测时调用)
+func (s *NodeState) ObserveLatency(duration int64) {
+	if duration < 0 {
+		duration = 0
+	}
+	if !s.SmoothedLatencySet {
+		s.SmoothedDuration = float64(duration)
+		s.SmoothedLatencySet = true
+		return
+	}
+	s.SmoothedDuration = s.SmoothedDuration*(1-latencyEWMAAlpha) + float64(duration)*latencyEWMAAlpha
+}
+
+// EffectiveLatency 返回平滑后的探测延迟, 尚未取得平滑值前回退最近一次探测延迟
+func (s *NodeState) EffectiveLatency() float64 {
+	if s.SmoothedLatencySet {
+		return s.SmoothedDuration
+	}
+	return float64(s.LastDuration)
 }
 
 func (s *NodeState) RecordProbe(ok bool, maxWindow int) {
@@ -411,6 +455,8 @@ func normalizeStrategyToken(token string) (SwitchStrategy, bool) {
 		return StrategyLatency, true
 	case "priority", "order", "list", "顺序", "列表顺序", "优先级":
 		return StrategyPriority, true
+	case "balanced", "balance", "score", "hybrid", "weighted", "综合", "均衡", "平衡", "综合评分":
+		return StrategyBalanced, true
 	default:
 		return "", false
 	}
@@ -419,7 +465,7 @@ func normalizeStrategyToken(token string) (SwitchStrategy, bool) {
 func parseSwitchMode(raw string) ([]SwitchStrategy, string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return append([]SwitchStrategy(nil), DefaultSwitchStrategies...), "stability,latency,priority", nil
+		return append([]SwitchStrategy(nil), DefaultSwitchStrategies...), DefaultSwitchMode, nil
 	}
 
 	norm := strings.ReplaceAll(trimmed, "->", ",")
@@ -438,7 +484,7 @@ func parseSwitchMode(raw string) ([]SwitchStrategy, string, error) {
 		}
 		strat, ok := normalizeStrategyToken(token)
 		if !ok {
-			return nil, "", fmt.Errorf("不支持的切换模式/策略: %s (可选: stability / latency / priority)", token)
+			return nil, "", fmt.Errorf("不支持的切换模式/策略: %s (可选: stability / latency / priority / balanced)", token)
 		}
 		if !seen[strat] {
 			seen[strat] = true
@@ -448,7 +494,7 @@ func parseSwitchMode(raw string) ([]SwitchStrategy, string, error) {
 	}
 
 	if len(result) == 0 {
-		return append([]SwitchStrategy(nil), DefaultSwitchStrategies...), "stability,latency,priority", nil
+		return append([]SwitchStrategy(nil), DefaultSwitchStrategies...), DefaultSwitchMode, nil
 	}
 
 	return result, strings.Join(nameStrs, ","), nil
@@ -588,7 +634,7 @@ func loadConfig(path string) (*Config, error) {
 	}
 
 	if cfg.ProbeTimeout <= 0 {
-		cfg.ProbeTimeout = 7
+		cfg.ProbeTimeout = DefaultProbeTimeout
 	}
 	if cfg.CF.TTL <= 0 {
 		cfg.CF.TTL = 60
@@ -607,8 +653,22 @@ func loadConfig(path string) (*Config, error) {
 	if cfg.StabilityWindow <= 0 {
 		cfg.StabilityWindow = DefaultStabilityWindow
 	}
+	applyBalancedDefaults(&cfg)
 
 	return &cfg, nil
+}
+
+// applyBalancedDefaults 补齐并约束均衡模式配置参数
+func applyBalancedDefaults(cfg *Config) {
+	if cfg.StabilityPenalty <= 0 {
+		cfg.StabilityPenalty = DefaultStabilityPenalty
+	}
+	if cfg.BalancedMargin <= 0 {
+		cfg.BalancedMargin = DefaultBalancedMargin
+	}
+	if cfg.BalancedMargin > MaxBalancedMargin {
+		cfg.BalancedMargin = MaxBalancedMargin
+	}
 }
 
 // ============================================================
@@ -697,12 +757,13 @@ func NewFailoverApp(cfg *Config) (*FailoverApp, error) {
 			cfg.SwitchMode = normMode
 		} else {
 			cfg.SwitchStrategies = append([]SwitchStrategy(nil), DefaultSwitchStrategies...)
-			cfg.SwitchMode = "stability,latency,priority"
+			cfg.SwitchMode = DefaultSwitchMode
 		}
 	}
 	if cfg.StabilityWindow <= 0 {
 		cfg.StabilityWindow = DefaultStabilityWindow
 	}
+	applyBalancedDefaults(cfg)
 
 	var probeTimeout time.Duration
 	if cfg.ProbeTimeout > 1000 {
@@ -1094,6 +1155,7 @@ func (a *FailoverApp) applyProbeResult(s *NodeState, res probeResult) bool {
 	s.LastDuration = res.duration
 
 	if res.ok {
+		s.ObserveLatency(res.duration)
 		s.OkStreak++
 		s.FailStreak = 0
 		s.LastError = ""
@@ -1119,26 +1181,41 @@ func (a *FailoverApp) applyProbeResult(s *NodeState, res probeResult) bool {
 	return statusChanged
 }
 
-func (a *FailoverApp) hasStabilityStrategy() bool {
+func (a *FailoverApp) hasStrategy(target SwitchStrategy) bool {
 	if a == nil || a.cfg == nil {
 		return false
 	}
 	for _, strat := range a.cfg.SwitchStrategies {
-		if strat == StrategyStability {
+		if strat == target {
 			return true
 		}
 	}
 	return false
 }
 
+func (a *FailoverApp) hasStabilityStrategy() bool {
+	return a.hasStrategy(StrategyStability)
+}
+
+func (a *FailoverApp) hasBalancedStrategy() bool {
+	return a.hasStrategy(StrategyBalanced)
+}
+
+func formatStabilityPct(rate float64) string {
+	ratePct := rate * 100
+	if math.Abs(ratePct-math.Round(ratePct)) < 1e-6 {
+		return fmt.Sprintf("%.0f%%", math.Round(ratePct))
+	}
+	return fmt.Sprintf("%.1f%%", ratePct)
+}
+
 func (a *FailoverApp) formatNodeSuffix(s *NodeState) string {
 	if s.Status == StatusHealthy {
+		if a.hasBalancedStrategy() {
+			return fmt.Sprintf("%dms (稳定性 %s, 评分 %.0fms)", s.LastDuration, formatStabilityPct(s.StabilityRate()), nodeBalanceCost(s, a.stabilityPenalty()))
+		}
 		if a.hasStabilityStrategy() {
-			ratePct := s.StabilityRate() * 100
-			if math.Abs(ratePct-math.Round(ratePct)) < 1e-6 {
-				return fmt.Sprintf("%dms (稳定性 %.0f%%)", s.LastDuration, math.Round(ratePct))
-			}
-			return fmt.Sprintf("%dms (稳定性 %.1f%%)", s.LastDuration, ratePct)
+			return fmt.Sprintf("%dms (稳定性 %s)", s.LastDuration, formatStabilityPct(s.StabilityRate()))
 		}
 		return fmt.Sprintf("%dms", s.LastDuration)
 	}
@@ -1192,13 +1269,18 @@ func compareStability(a, b *NodeState, windowSize int) int {
 		return 1
 	}
 
-	streakA := a.EventOkStreak()
-	streakB := b.EventOkStreak()
-	if streakA > streakB {
-		return -1
+	if windowSize <= 0 {
+		windowSize = DefaultStabilityWindow
 	}
-	if streakB > streakA {
-		return 1
+	if len(a.History) < windowSize || len(b.History) < windowSize {
+		streakA := a.EventOkStreak()
+		streakB := b.EventOkStreak()
+		if streakA > streakB {
+			return -1
+		}
+		if streakB > streakA {
+			return 1
+		}
 	}
 
 	return 0
@@ -1224,26 +1306,89 @@ func comparePriority(a, b *NodeState) int {
 	return 0
 }
 
-func compareNodesWithStrategies(a, b *NodeState, strategies []SwitchStrategy, windowSize int) int {
+func nodeBalanceCost(s *NodeState, penaltyPerPct float64) float64 {
+	return s.EffectiveLatency() + penaltyPerPct*(1-s.StabilityRate())*100
+}
+
+func compareBalanced(a, b *NodeState, penaltyPerPct float64) int {
+	costA := nodeBalanceCost(a, penaltyPerPct)
+	costB := nodeBalanceCost(b, penaltyPerPct)
+
+	const epsilon = 1e-6
+	if costA < costB-epsilon {
+		return -1
+	}
+	if costB < costA-epsilon {
+		return 1
+	}
+	return 0
+}
+
+func compareNodeByStrategy(a, b *NodeState, strat SwitchStrategy, windowSize int, penaltyPerPct float64) int {
+	switch strat {
+	case StrategyStability:
+		return compareStability(a, b, windowSize)
+	case StrategyLatency:
+		return compareLatency(a, b)
+	case StrategyPriority:
+		return comparePriority(a, b)
+	case StrategyBalanced:
+		return compareBalanced(a, b, penaltyPerPct)
+	default:
+		return 0
+	}
+}
+
+func compareNodesWithStrategies(a, b *NodeState, strategies []SwitchStrategy, windowSize int, penaltyPerPct float64) int {
 	for _, strat := range strategies {
-		var cmp int
-		switch strat {
-		case StrategyStability:
-			cmp = compareStability(a, b, windowSize)
-		case StrategyLatency:
-			cmp = compareLatency(a, b)
-		case StrategyPriority:
-			cmp = comparePriority(a, b)
-		}
-		if cmp != 0 {
+		if cmp := compareNodeByStrategy(a, b, strat, windowSize, penaltyPerPct); cmp != 0 {
 			return cmp
 		}
 	}
 	return 0
 }
 
+func (a *FailoverApp) stabilityPenalty() float64 {
+	if a == nil || a.cfg == nil || a.cfg.StabilityPenalty <= 0 {
+		return DefaultStabilityPenalty
+	}
+	return a.cfg.StabilityPenalty
+}
+
+// balancedMargin 返回均衡模式防抖迟滞阈值 (0~0.9 比例)
+func (a *FailoverApp) balancedMargin() float64 {
+	if a == nil || a.cfg == nil || a.cfg.BalancedMargin <= 0 {
+		return DefaultBalancedMargin / 100
+	}
+	margin := a.cfg.BalancedMargin
+	if margin > MaxBalancedMargin {
+		margin = MaxBalancedMargin
+	}
+	return margin / 100
+}
+
 func (a *FailoverApp) compareNodes(nodeA, nodeB *NodeState) int {
-	return compareNodesWithStrategies(nodeA, nodeB, a.cfg.SwitchStrategies, a.cfg.StabilityWindow)
+	return compareNodesWithStrategies(nodeA, nodeB, a.cfg.SwitchStrategies, a.cfg.StabilityWindow, a.stabilityPenalty())
+}
+
+func (a *FailoverApp) decidingStrategy(nodeA, nodeB *NodeState) SwitchStrategy {
+	if a == nil || a.cfg == nil {
+		return ""
+	}
+	for _, strat := range a.cfg.SwitchStrategies {
+		if compareNodeByStrategy(nodeA, nodeB, strat, a.cfg.StabilityWindow, a.stabilityPenalty()) != 0 {
+			return strat
+		}
+	}
+	return ""
+}
+
+// balancedSwitchAllowed 均衡模式防抖: 候选综合评分不高于当前活跃节点评分的 (1 - balanced_margin%) 时才允许切换 (即低至少 balanced_margin%)
+func (a *FailoverApp) balancedSwitchAllowed(cand, cur *NodeState) bool {
+	penalty := a.stabilityPenalty()
+	candCost := nodeBalanceCost(cand, penalty)
+	curCost := nodeBalanceCost(cur, penalty)
+	return candCost <= curCost*(1-a.balancedMargin())
 }
 
 func (a *FailoverApp) evaluateTarget() Decision {
@@ -1267,10 +1412,13 @@ func (a *FailoverApp) evaluateTarget() Decision {
 
 	// 1. 若当前活跃候选仍健康:
 	// 若最佳候选严格优于当前活跃节点则切换; 若平局或当前活跃节点已是最优则保持活跃节点
+	// 均衡策略触发切换时还需满足防抖迟滞阈值, 避免延迟小幅波动导致频繁切线
 	if a.activeIndex >= 0 && a.activeIndex < len(a.state) && a.state[a.activeIndex].Status == StatusHealthy {
 		activeNode := a.state[a.activeIndex]
 		if a.compareNodes(best, activeNode) < 0 {
-			return Decision{TargetIndex: best.Index}
+			if a.decidingStrategy(best, activeNode) != StrategyBalanced || a.balancedSwitchAllowed(best, activeNode) {
+				return Decision{TargetIndex: best.Index}
+			}
 		}
 		return Decision{TargetIndex: a.activeIndex}
 	}
@@ -1345,6 +1493,7 @@ func (a *FailoverApp) RunCycle() {
 			res := results[i]
 			s.LastDuration = res.duration
 			if res.ok {
+				s.ObserveLatency(res.duration)
 				s.Status = StatusHealthy
 				s.OkStreak = 1
 				s.FailStreak = 0
